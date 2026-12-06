@@ -1,0 +1,70 @@
+---
+- name: Controlled RHEL lab patching
+  hosts: lab
+  become: true
+  gather_facts: true
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    apply_patches: false
+    backup_verified: false
+    allow_reboot: false
+    min_free_bytes: 2147483648
+    health_service: sshd
+  tasks:
+    - name: Validate platform and explicit approval
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.os_family == 'RedHat'
+          - ansible_facts.distribution_major_version | int in [8, 9]
+          - not (apply_patches | bool) or (backup_verified | bool)
+    - name: Capture pre-change resources
+      ansible.builtin.command: free -m
+      changed_when: false
+      register: memory_before
+    - name: Capture CPU load
+      ansible.builtin.command: uptime
+      changed_when: false
+      register: load_before
+    - name: Check free space on root filesystem
+      ansible.builtin.assert:
+        that: item.size_available | int >= min_free_bytes | int
+      loop: '{{ ansible_facts.mounts }}'
+      when: item.mount == '/'
+      loop_control:
+        label: '{{ item.mount }}'
+    - name: Verify baseline service health
+      ansible.builtin.command: systemctl is-active {{ health_service }}
+      changed_when: false
+    - name: Apply updates or preview package transaction
+      ansible.builtin.dnf:
+        name: '*'
+        state: latest
+        update_only: true
+      check_mode: '{{ not (apply_patches | bool) or ansible_check_mode }}'
+      register: patch_result
+    - name: Check whether reboot is required
+      ansible.builtin.command: needs-restarting -r
+      register: reboot_check
+      changed_when: false
+      failed_when: reboot_check.rc not in [0, 1]
+      when: apply_patches | bool and not ansible_check_mode
+    - name: Reboot only with approval
+      ansible.builtin.reboot:
+        reboot_timeout: 900
+      when:
+        - apply_patches | bool
+        - allow_reboot | bool
+        - not ansible_check_mode
+        - reboot_check.rc | default(0) == 1
+    - name: Validate service after change
+      ansible.builtin.command: systemctl is-active {{ health_service }}
+      changed_when: false
+    - name: Report transaction and reboot status
+      ansible.builtin.debug:
+        msg:
+          host: '{{ inventory_hostname }}'
+          preview_only: '{{ not (apply_patches | bool) or ansible_check_mode }}'
+          package_transaction_changed: '{{ patch_result.changed }}'
+          reboot_required_before_optional_reboot: '{{ reboot_check.rc | default("not checked") }}'
+          service: '{{ health_service }}'
